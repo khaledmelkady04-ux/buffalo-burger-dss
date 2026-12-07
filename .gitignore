@@ -2,3 +2,4 @@ __pycache__/
 *.pyc
 .streamlit/secrets.toml
 app_backup_original.py
+style_variants/

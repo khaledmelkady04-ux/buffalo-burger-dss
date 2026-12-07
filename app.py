@@ -1,10 +1,17 @@
+from html import escape as html_escape
+from pathlib import Path
+
 import streamlit as st
 import numpy as np
 import pandas as pd
 
+ASSETS = Path(__file__).parent / "assets"
+LOGO_DARK = ASSETS / "logo_dark.png"
+LOGO_EMBLEM = ASSETS / "logo_emblem.png"
+
 st.set_page_config(
     page_title="Buffalo Burger DSS",
-    page_icon="🍔",
+    page_icon=str(LOGO_EMBLEM),
     layout="wide"
 )
 
@@ -61,23 +68,19 @@ DEFAULT_PROBLEM = (
     "competition. Management needs to choose the single best location."
 )
 
-NAV_PAGES = [
-    "Company Overview",
-    "A. Problem Definition",
-    "B. Data Input (Alternatives)",
-    "Decision Criteria",
-    "Selected Techniques",
-    "C1. AHP Analysis",
-    "C2. TOPSIS Analysis",
-    "Techniques Comparison",
-    "D. Final Recommendation",
-    "Limitations and Conclusion"
-]
-
-
 # =====================================================================
 # Session state (committed inputs; updated only when "Calculate" is pressed)
 # =====================================================================
+
+def empty_alternatives(names=None):
+    """Alternatives table with names but no data, for the user to fill in."""
+    if names is None:
+        names = DEFAULT_ALTERNATIVES["Location"].tolist()
+    df = pd.DataFrame({"Location": list(names)})
+    for column in CRITERIA_COLUMNS:
+        df[column] = np.nan
+    return df
+
 
 def init_state():
     ss = st.session_state
@@ -86,12 +89,69 @@ def init_state():
     if "problem_statement" not in ss:
         ss["problem_statement"] = DEFAULT_PROBLEM
     if "locations_data" not in ss:
-        ss["locations_data"] = DEFAULT_ALTERNATIVES.copy()
+        ss["locations_data"] = empty_alternatives()
     if "pairwise_values" not in ss:
-        ss["pairwise_values"] = [float(v) for _, _, v in DEFAULT_PAIRS]
+        ss["pairwise_values"] = [float("nan")] * len(DEFAULT_PAIRS)
+    if "editor_version" not in ss:
+        # Changing widget keys discards stale edits after Auto fill / Clear / Undo
+        ss["editor_version"] = 0
+    if "undo_stack" not in ss:
+        ss["undo_stack"] = []
 
 
 init_state()
+
+
+# =====================================================================
+# Undo history
+# =====================================================================
+
+UNDO_KEYS = ["company_name", "problem_statement", "locations_data", "pairwise_values"]
+MAX_UNDO = 50
+
+
+def snapshot():
+    ss = st.session_state
+    return {
+        "company_name": ss["company_name"],
+        "problem_statement": ss["problem_statement"],
+        "locations_data": ss["locations_data"].copy(),
+        "pairwise_values": list(ss["pairwise_values"])
+    }
+
+
+def commit(**changes):
+    """Save new inputs, remembering the previous ones so they can be undone."""
+    ss = st.session_state
+    before = snapshot()
+    changed = False
+    for key, value in changes.items():
+        old = ss[key]
+        if isinstance(value, pd.DataFrame):
+            same = old.reset_index(drop=True).equals(value.reset_index(drop=True))
+        elif isinstance(value, list):
+            same = len(old) == len(value) and np.array_equal(
+                np.array(old, dtype=float), np.array(value, dtype=float), equal_nan=True
+            )
+        else:
+            same = old == value
+        if not same:
+            changed = True
+        ss[key] = value
+    if changed:
+        ss["undo_stack"].append(before)
+        del ss["undo_stack"][:-MAX_UNDO]
+
+
+def undo():
+    ss = st.session_state
+    if not ss["undo_stack"]:
+        return
+    previous = ss["undo_stack"].pop()
+    for key in UNDO_KEYS:
+        ss[key] = previous[key]
+    ss["editor_version"] += 1
+    ss["show_undo_toast"] = True
 
 
 # =====================================================================
@@ -152,13 +212,11 @@ def ahp_eigenvector_weights(matrix):
     return vector / vector.sum(), float(values[k].real)
 
 
-def ahp_local_priorities(X):
+def decision_matrix_normalize(X):
     """
-    Local priority of each alternative under each criterion.
-    Benefit criterion: p = x / sum(x)
-    Cost criterion:    p = (1/x) / sum(1/x)
-    This equals the principal eigenvector of the pairwise matrix
-    built from the ratios of the data values (a perfectly consistent matrix).
+    Decision Matrix normalisation: each column becomes shares that sum to 1.
+    Benefit criterion: s = x / sum(x)
+    Cost criterion:    s = (1/x) / sum(1/x)
     """
     local = np.empty_like(X, dtype=float)
     for j in range(X.shape[1]):
@@ -205,32 +263,51 @@ def rank_desc(values):
     return pd.Series(values).rank(method="min", ascending=False).astype(int).to_numpy()
 
 
-def run_analysis():
-    """Run AHP and TOPSIS on the committed inputs. Returns None if data are invalid."""
+def pairwise_complete(values):
+    values = np.array(values, dtype=float)
+    return bool(np.isfinite(values).all() and (values >= 1 / 9 - 1e-9).all() and (values <= 9).all())
+
+
+def compute_ahp_weights():
+    """Criteria weights from the pairwise comparisons. None until every comparison is filled in."""
+    if not pairwise_complete(st.session_state["pairwise_values"]):
+        return None
+    pair_matrix = build_pairwise_matrix(st.session_state["pairwise_values"])
+    ahp = ahp_criteria_weights(pair_matrix)
+    return {
+        "pair_matrix": pair_matrix,
+        "ahp": ahp,
+        "weights": ahp["weights"]
+    }
+
+
+def run_analysis(ahp_part):
+    """Run the Decision Matrix and TOPSIS on the committed inputs. Returns None if data are invalid."""
+    if ahp_part is None:
+        return None
     df = st.session_state["locations_data"].reset_index(drop=True)
     X = get_decision_matrix(df)
     if X is None:
         return None
 
     names = df["Location"].astype(str).tolist()
-    pair_matrix = build_pairwise_matrix(st.session_state["pairwise_values"])
-    ahp = ahp_criteria_weights(pair_matrix)
-    weights = ahp["weights"]
-    eig_weights, eig_lambda = ahp_eigenvector_weights(pair_matrix)
+    pair_matrix = ahp_part["pair_matrix"]
+    ahp = ahp_part["ahp"]
+    weights = ahp_part["weights"]
 
-    local = ahp_local_priorities(X)
-    ahp_scores = local @ weights
+    dm_norm = decision_matrix_normalize(X)
+    dm_scores = dm_norm @ weights
 
     tp = topsis(X, weights)
 
-    ahp_rank = rank_desc(ahp_scores)
+    dm_rank = rank_desc(dm_scores)
     topsis_rank = rank_desc(tp["closeness"])
-    average_rank = (ahp_rank + topsis_rank) / 2
+    average_rank = (dm_rank + topsis_rank) / 2
 
     summary = pd.DataFrame({
         "Alternative": names,
-        "AHP Score": ahp_scores,
-        "AHP Rank": ahp_rank,
+        "Decision Matrix Score": dm_scores,
+        "Decision Matrix Rank": dm_rank,
         "TOPSIS Closeness": tp["closeness"],
         "TOPSIS Rank": topsis_rank,
         "Average Rank": average_rank
@@ -249,11 +326,9 @@ def run_analysis():
         "pair_matrix": pair_matrix,
         "ahp": ahp,
         "weights": weights,
-        "eig_weights": eig_weights,
-        "eig_lambda": eig_lambda,
-        "local": local,
-        "ahp_scores": ahp_scores,
-        "ahp_rank": ahp_rank,
+        "dm_norm": dm_norm,
+        "dm_scores": dm_scores,
+        "dm_rank": dm_rank,
         "topsis": tp,
         "topsis_rank": topsis_rank,
         "summary": summary
@@ -283,37 +358,382 @@ def criterion_positions(X, idx):
     return positions
 
 
+def tidy_numbers(df):
+    """Show whole-number columns as integers when they have no empty cells."""
+    df = df.copy()
+    for column in CRITERIA_COLUMNS:
+        values = pd.to_numeric(df[column], errors="coerce")
+        if values.notna().all() and (values % 1 == 0).all():
+            df[column] = values.astype("int64")
+        else:
+            df[column] = values.astype(float)
+    return df
+
+
+def with_unsaved_edits(df, editor_key):
+    """Apply edits typed in the data editor that were not saved with Save yet."""
+    df = df.reset_index(drop=True).copy()
+    state = st.session_state.get(editor_key)
+    if isinstance(state, dict):
+        for row, changes in state.get("edited_rows", {}).items():
+            for column, value in changes.items():
+                if column in df.columns:
+                    if column in CRITERIA_COLUMNS:
+                        df[column] = df[column].astype(float)
+                    df.at[int(row), column] = value
+    return df
+
+
+def autofill_empty_cells(df):
+    """
+    Fill only the empty cells of rows whose name matches an example location.
+    Other rows are kept exactly as they are. Returns (new_df, cells_filled).
+    """
+    df = df.reset_index(drop=True).copy()
+    for column in CRITERIA_COLUMNS:
+        df[column] = pd.to_numeric(df[column], errors="coerce").astype(float)
+    examples = {
+        str(row["Location"]).strip().lower(): row
+        for _, row in DEFAULT_ALTERNATIVES.iterrows()
+    }
+    filled = 0
+    for i, name in enumerate(df["Location"]):
+        example = examples.get(str(name).strip().lower())
+        if example is None:
+            continue
+        for column in CRITERIA_COLUMNS:
+            if pd.isna(df.at[i, column]):
+                df.at[i, column] = float(example[column])
+                filled += 1
+    return tidy_numbers(df), filled
+
+
+def pairwise_with_unsaved_edits(values, editor_key):
+    """Apply comparison values typed in the editor that were not saved yet."""
+    values = [float(v) for v in values]
+    state = st.session_state.get(editor_key)
+    if isinstance(state, dict):
+        for row, changes in state.get("edited_rows", {}).items():
+            if "Importance" in changes:
+                new_value = changes["Importance"]
+                values[int(row)] = float("nan") if new_value is None else float(new_value)
+    return values
+
+
+def autofill_pairwise(values):
+    """Fill only the empty comparisons with the example values."""
+    filled = 0
+    new_values = list(values)
+    for i, (_, _, example) in enumerate(DEFAULT_PAIRS):
+        if not np.isfinite(new_values[i]):
+            new_values[i] = float(example)
+            filled += 1
+    return new_values, filled
+
+
+def data_is_empty():
+    numeric = st.session_state["locations_data"][CRITERIA_COLUMNS].apply(
+        pd.to_numeric, errors="coerce"
+    )
+    return bool(numeric.isna().all().all())
+
+
 def show_invalid_data_error():
-    st.error(
-        "The alternatives data contain empty, zero or negative values. "
-        "Go to **B. Data Input** and enter positive numbers for every "
-        "criterion, then press **Calculate**."
+    if AHP_PART is None:
+        st.info(
+            "The priorities are not set yet. Go to step 3, **Set your priorities**, "
+            "fill in every comparison (or press **Auto fill**) and press **Calculate**."
+        )
+    if get_decision_matrix(st.session_state["locations_data"]) is not None:
+        return
+    if data_is_empty():
+        st.info(
+            "No data entered yet. Go to step 2, **Enter the data**, type in the data "
+            "for each alternative and press **Save**, or press "
+            "**Auto fill** to load the example data."
+        )
+    else:
+        st.error(
+            "The alternatives data contain empty, zero or negative values. "
+            "Go to step 2, **Enter the data**, and enter positive numbers for every "
+            "criterion, then press **Save**."
+        )
+
+
+AHP_PART = compute_ahp_weights()
+RESULTS = run_analysis(AHP_PART)
+
+
+# =====================================================================
+# Style (Midnight Red) and layout helpers
+# =====================================================================
+
+ACCENT = "#e5232b"
+
+# (page id, title, subtitle) for the four main steps
+STEPS = [
+    ("A. Problem Definition", "Define the problem", "Company and locations"),
+    ("B. Data Input (Alternatives)", "Enter the data", "Rent, customers, risk…"),
+    ("C1. AHP Analysis", "Set your priorities", "What matters most (AHP)"),
+    ("D. Final Recommendation", "See the results", "Ranking and recommendation"),
+]
+STEP_PAGES = [s[0] for s in STEPS]
+
+# (page id, label, icon) for the reference pages
+LEARN_PAGES = [
+    ("Decision Criteria", "The five criteria", ":material/checklist:"),
+    ("Selected Techniques", "The techniques used", ":material/lightbulb:"),
+    ("AHP Details", "How AHP works", ":material/balance:"),
+    ("Decision Matrix", "How Decision Matrix ranks", ":material/table_chart:"),
+    ("C2. TOPSIS Analysis", "How TOPSIS ranks", ":material/calculate:"),
+    ("Techniques Comparison", "Compare the two methods", ":material/compare_arrows:"),
+    ("Limitations and Conclusion", "Limitations and conclusion", ":material/flag:"),
+]
+
+if "page" not in st.session_state:
+    st.session_state["page"] = "Company Overview"
+
+
+def go_to(target):
+    st.session_state["page"] = target
+
+
+def step_done(index):
+    if index == 0:
+        return "A. Problem Definition" in st.session_state.get("visited", set())
+    if index == 1:
+        return RESULTS is not None
+    if index == 2:
+        return AHP_PART is not None and bool(st.session_state.get("ahp_calculated", False))
+    return False
+
+
+st.html(f"""
+<style>
+  [data-testid="stAppDeployButton"] {{ display: none; }}
+  [data-testid="stMainBlockContainer"] {{ max-width: 1180px; padding-top: 3.6rem; }}
+  [data-testid="stHeader"] {{ background: transparent; }}
+  .st-key-undo_button {{ display: none !important; }}
+
+  /* Cards */
+  [class*="st-key-card"] {{ background: #151517; box-shadow: 0 10px 30px rgba(0,0,0,.45); }}
+
+  /* Buttons */
+  [data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primaryFormSubmit"] {{
+    box-shadow: 0 0 18px rgba(229,35,43,.35); font-weight: 700; }}
+
+  /* Page header */
+  .dss-top {{ display: flex; align-items: center; gap: 14px; font-size: 13px;
+             color: #9c9ca5; margin: 0 0 22px; }}
+  .dss-progress {{ flex: 1; height: 6px; background: #26262a; border-radius: 999px; overflow: hidden; }}
+  .dss-progress div {{ height: 100%; background: {ACCENT}; border-radius: 999px; }}
+  .dss-eyebrow {{ color: {ACCENT}; font-weight: 700; font-size: 13px; letter-spacing: .07em;
+                 text-transform: uppercase; margin: 0; }}
+  .dss-h1 {{ font-size: 2.1rem; font-weight: 800; margin: 4px 0 6px; line-height: 1.2; }}
+  .dss-lead {{ color: #9c9ca5; margin: 0 0 6px; max-width: 75ch; font-size: 1rem; }}
+  .dss-tip {{ background: rgba(229,35,43,.08); border: 1px solid rgba(229,35,43,.3);
+             border-radius: 12px; padding: 12px 16px; font-size: .95rem; }}
+
+  /* Sidebar */
+  [data-testid="stSidebar"] [data-testid="stElementToolbar"] {{ display: none; }}
+  .dss-brand-sub {{ color: #85858e; font-size: 12.5px; margin: -6px 0 4px 2px; }}
+  .dss-label {{ text-transform: uppercase; letter-spacing: .08em; font-size: 11px; font-weight: 700;
+               color: #85858e; margin: 14px 0 2px 6px; }}
+  [class*="st-key-navgroup"] button {{ justify-content: flex-start; background: transparent;
+      border: none; box-shadow: none; padding: .5rem .75rem; min-height: 2.5rem; color: #f2f2f3; }}
+  [class*="st-key-navgroup"] button:hover {{ background: rgba(255,255,255,.05); color: #fff; }}
+  [class*="st-key-navgroup"] button > div {{ justify-content: flex-start; }}
+  [class*="st-key-navgroup"] button p {{ font-weight: 600; font-size: .93rem; }}
+  [class*="st-key-navgroup"] [data-testid="stIconMaterial"] {{ color: #6b6b74; }}
+  .st-key-navgroup_learn button p {{ font-weight: 500; color: #b5b5bd; }}
+  [class*="st-key-navgroup"] [data-testid="stVerticalBlock"] {{ gap: 2px; }}
+
+  /* Result cards */
+  .dss-card {{ background: #151517; border: 1px solid #27272b; border-radius: 14px;
+              padding: 20px 22px; box-shadow: 0 10px 30px rgba(0,0,0,.45); height: 100%; }}
+  .dss-card h3 {{ font-size: 1.1rem; margin: 0; }}
+  .dss-card .sub {{ color: #9c9ca5; font-size: .85rem; margin: 2px 0 6px; }}
+  .dss-winner {{ background: radial-gradient(120% 140% at 0% 0%, rgba(229,35,43,.35), #151517 60%); }}
+  .dss-winner .lbl {{ font-size: 13px; font-weight: 700; color: #9c9ca5; text-transform: uppercase;
+                     letter-spacing: .06em; }}
+  .dss-winner .name {{ font-size: 2.4rem; font-weight: 800; margin: 2px 0 8px; line-height: 1.1; }}
+  .dss-badge {{ display: inline-block; background: rgba(229,35,43,.16); color: #ff6b70; font-weight: 600;
+               font-size: 13px; padding: 4px 10px; border-radius: 999px; }}
+  .dss-why {{ margin: 14px 0 0; padding-left: 18px; font-size: .95rem; }}
+  .dss-why li {{ margin: 3px 0; }}
+  .dss-stats {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 18px; }}
+  .dss-stat {{ border: 1px solid #27272b; border-radius: 10px; padding: 10px 12px; background: #151517; }}
+  .dss-stat b {{ display: block; font-size: 1.3rem; }}
+  .dss-stat span {{ font-size: 12px; color: #9c9ca5; }}
+  .dss-rank {{ display: grid; grid-template-columns: 36px minmax(90px, 160px) 1fr 64px; align-items: center;
+              gap: 12px; padding: 9px 0; border-bottom: 1px solid #27272b; font-size: .95rem; }}
+  .dss-rank:last-child {{ border-bottom: 0; }}
+  .dss-pos {{ width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;
+             font-weight: 700; font-size: 13px; background: #26262a; }}
+  .dss-rank.first .dss-pos {{ background: {ACCENT}; color: #fff; }}
+  .dss-rank b {{ font-weight: 600; }}
+  .dss-rank .pct {{ text-align: right; color: #9c9ca5; font-variant-numeric: tabular-nums; }}
+  .dss-track {{ height: 10px; border-radius: 999px; background: #26262a; overflow: hidden; }}
+  .dss-fill {{ height: 100%; border-radius: 999px; background: {ACCENT}; }}
+  .dss-legend {{ font-size: .85rem; color: #9c9ca5; }}
+  .dss-legend b {{ color: #f2f2f3; }}
+  .dss-stepcard {{ background: #151517; border: 1px solid #27272b; border-radius: 14px; padding: 16px; height: 100%; }}
+  .dss-stepcard .n {{ width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;
+                     background: rgba(229,35,43,.16); color: #ff6b70; font-weight: 700; font-size: 13px; margin-bottom: 10px; }}
+  .dss-stepcard b {{ display: block; margin-bottom: 2px; }}
+  .dss-stepcard span {{ color: #9c9ca5; font-size: .88rem; }}
+  @media (max-width: 640px) {{
+    .dss-rank {{ grid-template-columns: 30px 90px 1fr 52px; gap: 8px; }}
+    .dss-h1 {{ font-size: 1.7rem; }}
+  }}
+</style>
+""")
+
+
+def page_header(title, lead="", step=None):
+    if step is not None:
+        top = (
+            f'<div class="dss-top"><div class="dss-progress"><div style="width:{step * 25}%"></div></div>'
+            f'<span>Step {step} of 4</span></div>'
+        )
+        eyebrow = f"Step {step}"
+    else:
+        top = ""
+        eyebrow = "Learn more"
+    st.html(
+        f'{top}<p class="dss-eyebrow">{eyebrow}</p><div class="dss-h1">{html_escape(title)}</div>'
+        + (f'<p class="dss-lead">{lead}</p>' if lead else "")
     )
 
 
-RESULTS = run_analysis()
+def tip(text):
+    st.html(f'<div class="dss-tip">💡 {text}</div>')
+
+
+def step_nav(step):
+    """Back / Next buttons at the bottom of a step page (step is 1-4)."""
+    st.write("")
+    left, _, right = st.columns([1, 1.2, 1.3])
+    if step > 1:
+        left.button("← Back", on_click=go_to, args=(STEP_PAGES[step - 2],),
+                    width="stretch", key=f"back_{step}")
+    if step < 4:
+        right.button(f"Next: {STEPS[step][1]} →", type="primary", on_click=go_to,
+                     args=(STEP_PAGES[step],), width="stretch", key=f"next_{step}")
+
+
+def weights_card_html(weights, title="Criteria Weights Visualization",
+                      subtitle="Calculated from the pairwise comparisons"):
+    rows = "".join(
+        f"""
+        <div class="cw-row">
+          <div class="cw-labels"><span class="cw-pct">{pct:.2f}%</span><span class="cw-name">{name}</span></div>
+          <div class="cw-track"><div class="cw-fill" style="width:{pct:.2f}%"></div></div>
+        </div>"""
+        for name, pct in sorted(zip(CRITERIA, weights * 100), key=lambda item: item[1], reverse=True)
+    )
+    return f"""
+    <style>
+      .cw-card {{ background: #151517; border: 1px solid #27272b; border-radius: 14px;
+                 padding: 18px 20px 20px; box-shadow: 0 10px 30px rgba(0,0,0,.45); height: 100%; }}
+      .cw-title {{ text-align: right; font-weight: 700; font-size: 1.1rem; margin: 0 0 4px; }}
+      .cw-sub {{ text-align: right; color: #9c9ca5; font-size: 0.85rem; margin: 0 0 12px; }}
+      .cw-row {{ margin-top: 12px; }}
+      .cw-labels {{ display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; }}
+      .cw-pct {{ color: #9c9ca5; font-variant-numeric: tabular-nums; }}
+      .cw-name {{ font-weight: 700; }}
+      .cw-track {{ height: 10px; border-radius: 999px; background: #26262a;
+                  display: flex; justify-content: flex-end; overflow: hidden; }}
+      .cw-fill {{ height: 100%; border-radius: 999px; background: {ACCENT}; }}
+    </style>
+    <div class="cw-card">
+      <p class="cw-title">{title}</p>
+      <p class="cw-sub">{subtitle}</p>
+      {rows}
+    </div>"""
 
 
 # =====================================================================
 # Sidebar
 # =====================================================================
 
-st.sidebar.title(f"🍔 {st.session_state['company_name']} DSS")
+page = st.session_state["page"]
+st.session_state.setdefault("visited", set()).add(page)
 
-page = st.sidebar.radio("Navigation", NAV_PAGES)
+with st.sidebar:
+    st.image(str(LOGO_DARK), width=170)
+    st.html('<div class="dss-brand-sub">Branch location helper</div>')
 
-st.sidebar.divider()
-if RESULTS is not None:
-    top = RESULTS["summary"].iloc[0]
-    st.sidebar.caption("Current recommendation")
-    st.sidebar.markdown(f"**🏆 {top['Alternative']}**")
-    cr_value = RESULTS["ahp"]["cr"]
-    st.sidebar.caption(
-        f"AHP CR = {cr_value:.3f} "
-        f"({'consistent' if cr_value < 0.10 else 'inconsistent'})"
-    )
+    with st.container(key="navgroup_home"):
+        st.button("Home", icon=":material/home:", key="nav_home", width="stretch",
+                  on_click=go_to, args=("Company Overview",))
+
+    st.html('<div class="dss-label">Your progress</div>')
+    with st.container(key="navgroup_steps"):
+        for i, (target, title, subtitle) in enumerate(STEPS):
+            if step_done(i):
+                icon = ":material/check_circle:"
+            else:
+                icon = f":material/counter_{i + 1}:"
+            st.button(title, icon=icon, key=f"nav_step{i}", width="stretch", help=subtitle,
+                      wrap=False, on_click=go_to, args=(target,))
+
+    st.html('<div class="dss-label">Learn more</div>')
+    with st.container(key="navgroup_learn"):
+        for i, (target, label, icon) in enumerate(LEARN_PAGES):
+            st.button(label, icon=icon, key=f"nav_learn{i}", width="stretch", wrap=False,
+                      on_click=go_to, args=(target,))
+
+# Highlight the current page and completed steps in the sidebar
+nav_css = []
+if page == "Company Overview":
+    active_key = "nav_home"
+elif page in STEP_PAGES:
+    active_key = f"nav_step{STEP_PAGES.index(page)}"
 else:
-    st.sidebar.warning("Input data are invalid.")
+    active_key = f"nav_learn{[p[0] for p in LEARN_PAGES].index(page)}"
+nav_css.append(
+    f".st-key-{active_key} button {{ background: rgba(229,35,43,.16) !important; }}"
+    f".st-key-{active_key} button p {{ color: #fff !important; }}"
+    f".st-key-{active_key} [data-testid='stIconMaterial'] {{ color: {ACCENT} !important; }}"
+)
+for i in range(len(STEPS)):
+    if step_done(i):
+        nav_css.append(f".st-key-nav_step{i} [data-testid='stIconMaterial'] {{ color: {ACCENT} !important; }}")
+st.html(f"<style>{''.join(nav_css)}</style>")
+
+# Scroll back to the top whenever the page changes
+if st.session_state.get("last_page") != page:
+    st.session_state["last_page"] = page
+    st.session_state["page_changes"] = st.session_state.get("page_changes", 0) + 1
+    st.sidebar.html(
+        f"""<script>
+        // page change #{st.session_state["page_changes"]}
+        (function () {{
+          const toTop = () => {{
+            const main = document.querySelector('[data-testid="stMain"]');
+            if (main) main.scrollTo({{ top: 0 }});
+            window.scrollTo(0, 0);
+          }};
+          toTop();
+          setTimeout(toTop, 60);
+          setTimeout(toTop, 300);
+        }})();
+        </script>""",
+        unsafe_allow_javascript=True
+    )
+
+# Hidden button: only the Ctrl+Z shortcut is used to trigger it
+st.sidebar.button(
+    "Undo",
+    key="undo_button",
+    shortcut="Ctrl+Z",
+    on_click=undo,
+    disabled=not st.session_state["undo_stack"]
+)
+
+if st.session_state.pop("show_undo_toast", False):
+    st.toast("Last change undone")
 
 
 # =====================================================================
@@ -321,61 +741,56 @@ else:
 # =====================================================================
 
 if page == "Company Overview":
-    company = st.session_state["company_name"]
-    st.title(f"🍔 {company}")
-    st.subheader("Decision Support System for Branch Location Selection")
-
-    st.write(
-        f"{company} is an Egyptian burger restaurant chain with branches "
-        "across the country. As the company grows, it must decide where to "
-        "open new branches. A poor location choice ties up capital in rent "
-        "and fit-out costs for years, so the decision benefits from a "
-        "structured, transparent method."
+    company = html_escape(st.session_state["company_name"])
+    st.html(
+        '<p class="dss-eyebrow">Welcome</p>'
+        f'<div class="dss-h1">Find the best location for the next {company} branch</div>'
+        f'<p class="dss-lead">{company} is an Egyptian burger restaurant chain. Opening a branch in '
+        "the wrong place ties up money in rent and fit-out for years. This tool compares the "
+        "candidate locations in Alexandria: <b>AHP</b> works out what matters most, then the "
+        "<b>Decision Matrix</b> and <b>TOPSIS</b> each rank the locations, and the tool tells "
+        "you which one to choose.</p>"
     )
 
-    st.info(
-        "This system helps select the best location for a new "
-        f"{company} branch in Alexandria using two decision-making "
-        "techniques: **AHP** and **TOPSIS**."
-    )
+    st.write("")
+    step_cols = st.columns(4)
+    for i, (col, (_, title, subtitle)) in enumerate(zip(step_cols, STEPS)):
+        col.html(
+            f'<div class="dss-stepcard"><div class="n">{i + 1}</div>'
+            f"<b>{title}</b><span>{subtitle}</span></div>"
+        )
 
-    if RESULTS is not None:
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Alternatives", len(RESULTS["names"]))
-        c2.metric("Criteria", len(CRITERIA))
-        c3.metric("Techniques", "AHP + TOPSIS")
+    st.write("")
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Locations to compare", len(st.session_state["locations_data"]))
+    c2.metric("Criteria", len(CRITERIA))
+    c3.metric("Methods", "AHP · DM · TOPSIS")
 
-    st.subheader("How to use this DSS")
-    st.markdown("""
-    1. **A. Problem Definition:** enter the company name, the problem,
-       the number of alternatives and their names.
-    2. **B. Data Input:** enter or edit the data for each alternative,
-       then press **Calculate**.
-    3. **C. Apply Decision Techniques:** review or edit the AHP pairwise
-       comparisons (criteria weights) and see every AHP and TOPSIS step.
-    4. **D. Results & Recommendation:** see the ranking, charts, the
-       comparison between the two techniques and the recommended decision.
-
-    Every time you change numbers and press **Calculate**, all results
-    update automatically.
-    """)
+    st.write("")
+    st.button("Start: define the problem →", type="primary",
+              on_click=go_to, args=(STEP_PAGES[0],))
+    st.caption("Every time you change numbers and press **Save** or **Calculate**, the results update automatically.")
 
 
 elif page == "A. Problem Definition":
-    st.title("A. Problem Definition")
+    page_header(
+        "Define the problem",
+        "Tell the system who the decision is for, what needs deciding and which "
+        "locations are on the table.",
+        step=1
+    )
 
-    st.subheader("Business Problem")
-    st.write(st.session_state["problem_statement"])
+    with st.container(border=True, key="card_problem"):
+        st.markdown("#### The business problem")
+        st.write(st.session_state["problem_statement"])
+        st.markdown("""
+        - **Decision to make:** choose one location for the new branch.
+        - **Type of problem:** multi-criteria selection among a finite set of alternatives.
+        - **Why a DSS is needed:** the criteria conflict (the cheapest site is not
+          the busiest), so a structured method is needed to balance them.
+        """)
 
-    st.markdown("""
-    - **Decision to make:** choose one location for the new branch.
-    - **Type of problem:** multi-criteria selection among a finite set of alternatives.
-    - **Why a DSS is needed:** the criteria conflict (the cheapest site is not
-      the busiest), so a structured method is needed to balance them.
-    """)
-
-    st.divider()
-    st.subheader("Edit the problem definition")
+    st.markdown("#### Edit the problem definition")
 
     current_names = st.session_state["locations_data"]["Location"].astype(str).tolist()
 
@@ -385,7 +800,7 @@ elif page == "A. Problem Definition":
         max_value=10,
         value=len(current_names),
         step=1,
-        key="num_alternatives_input"
+        key=f"num_alternatives_input_{st.session_state['editor_version']}"
     ))
 
     with st.form("problem_definition_form"):
@@ -408,7 +823,7 @@ elif page == "A. Problem Definition":
                 name_columns[i % len(name_columns)].text_input(
                     f"Alternative {i + 1}",
                     value=default_name,
-                    key=f"alt_name_{i}"
+                    key=f"alt_name_{i}_{st.session_state['editor_version']}"
                 )
             )
 
@@ -439,74 +854,104 @@ elif page == "A. Problem Definition":
                 if values.notna().all() and (values % 1 == 0).all():
                     new[column] = values.astype("int64")
 
-            st.session_state["company_name"] = company_input.strip()
-            st.session_state["problem_statement"] = problem_input.strip()
-            st.session_state["locations_data"] = new
-            st.success(
-                "Problem definition saved. New alternatives start with median "
-                "values; edit them in **B. Data Input**."
+            commit(
+                company_name=company_input.strip(),
+                problem_statement=problem_input.strip(),
+                locations_data=new
             )
             st.rerun()
 
+    step_nav(1)
+
 
 elif page == "B. Data Input (Alternatives)":
-    st.title("B. Data Input - Available Alternatives")
-
-    st.write(
-        "Edit the data for each alternative location, then press "
-        "**Calculate** to update all results. Alternative names are "
-        "changed in **A. Problem Definition**."
+    page_header(
+        "Enter the data for each location",
+        "One row per location. Click a cell to type a number, then press "
+        "<b>Save</b>. Location names are changed in step 1.",
+        step=2
     )
 
-    with st.form("data_input_form"):
-        edited_data = st.data_editor(
-            st.session_state["locations_data"],
-            hide_index=True,
-            num_rows="fixed",
-            column_config={
-                "Location": st.column_config.TextColumn(disabled=True),
-                "Cost (EGP)": st.column_config.NumberColumn(
-                    help="Monthly rent in EGP (lower is better)", min_value=1, format="%d"
-                ),
-                "Location Score": st.column_config.NumberColumn(
-                    help="Accessibility, 1-10 (higher is better)", min_value=1, max_value=10
-                ),
-                "Expected Customers": st.column_config.NumberColumn(
-                    help="Customers per day (higher is better)", min_value=1
-                ),
-                "Setup Time (Days)": st.column_config.NumberColumn(
-                    help="Days to prepare the branch (lower is better)", min_value=1
-                ),
-                "Competition Risk": st.column_config.NumberColumn(
-                    help="Competition level, 1-10 (lower is better)", min_value=1, max_value=10
-                )
-            },
-            key="locations_editor"
-        )
-        calculate = st.form_submit_button("Calculate", type="primary")
-
-    if calculate:
-        if get_decision_matrix(edited_data) is None:
-            st.error("Please enter a positive number in every cell.")
-        else:
-            st.session_state["locations_data"] = edited_data.reset_index(drop=True)
+    with st.container(border=True, key="card_data"):
+        head, b1, b2 = st.columns([4, 1, 1], vertical_alignment="center")
+        head.markdown("#### Locations")
+        if b1.button("Auto fill", width="stretch"):
+            editor_key = f"locations_editor_{st.session_state['editor_version']}"
+            current = with_unsaved_edits(st.session_state["locations_data"], editor_key)
+            filled, count = autofill_empty_cells(current)
+            if count:
+                commit(locations_data=filled)
+                st.session_state["editor_version"] += 1
+                st.rerun()
+            else:
+                st.toast("Nothing to fill: no empty cells for the example locations.")
+        if b2.button("Clear data", width="stretch"):
+            commit(locations_data=empty_alternatives(
+                st.session_state["locations_data"]["Location"].tolist()
+            ))
+            st.session_state["editor_version"] += 1
             st.rerun()
 
-    st.caption("All numerical values are hypothetical and used for educational purposes.")
+        st.html(
+            '<div class="dss-legend"><b>↓</b> lower is better &nbsp;·&nbsp; '
+            '<b>↑</b> higher is better &nbsp;·&nbsp; hover a column title for details</div>'
+        )
 
-    if RESULTS is None:
-        show_invalid_data_error()
-    else:
-        st.subheader("Updated results")
-        preview = RESULTS["summary"][
-            ["Final Rank", "Alternative", "AHP Rank", "TOPSIS Rank"]
-        ]
-        st.dataframe(preview, hide_index=True)
-        st.success(f"Current recommendation: **{RESULTS['summary'].iloc[0]['Alternative']}**")
+        with st.form("data_input_form", border=False):
+            edited_data = st.data_editor(
+                st.session_state["locations_data"],
+                hide_index=True,
+                num_rows="fixed",
+                column_config={
+                    "Location": st.column_config.TextColumn("Location", disabled=True),
+                    "Cost (EGP)": st.column_config.NumberColumn(
+                        "Rent (EGP/month) ↓", help="Monthly rent in EGP. Lower is better.",
+                        min_value=1, format="%d"
+                    ),
+                    "Location Score": st.column_config.NumberColumn(
+                        "Accessibility (1–10) ↑", help="How easy the location is to reach, 1-10. Higher is better.",
+                        min_value=1, max_value=10
+                    ),
+                    "Expected Customers": st.column_config.NumberColumn(
+                        "Customers / day ↑", help="Expected customers per day. Higher is better.",
+                        min_value=1
+                    ),
+                    "Setup Time (Days)": st.column_config.NumberColumn(
+                        "Setup time (days) ↓", help="Days needed to prepare the branch. Lower is better.",
+                        min_value=1
+                    ),
+                    "Competition Risk": st.column_config.NumberColumn(
+                        "Competition (1–10) ↓", help="Level of competition nearby, 1-10. Lower is better.",
+                        min_value=1, max_value=10
+                    )
+                },
+                key=f"locations_editor_{st.session_state['editor_version']}",
+                placeholder="—"
+            )
+            calculate = st.form_submit_button("Save", type="primary")
+
+    if calculate:
+        # Always save what was typed, so partial work is not lost
+        commit(locations_data=edited_data.reset_index(drop=True))
+        st.rerun()
+
+    numeric = st.session_state["locations_data"][CRITERIA_COLUMNS].apply(
+        pd.to_numeric, errors="coerce"
+    )
+    bad = int((numeric.isna() | (numeric <= 0)).sum().sum())
+    if bad and not data_is_empty():
+        st.warning(
+            f"Your data are saved, but {bad} cell(s) are still empty or not "
+            "positive. Fill them in and press **Save** to see the results."
+        )
+
+    st.caption("The example data are hypothetical and used for educational purposes.")
+    step_nav(2)
+
 
 
 elif page == "Decision Criteria":
-    st.title("Decision Criteria")
+    page_header("The five criteria", "What each location is judged on, and whether a higher or lower value is better.")
 
     st.write(
         f"We use {len(CRITERIA)} criteria to evaluate the alternative locations."
@@ -532,8 +977,8 @@ elif page == "Decision Criteria":
         "Type": CRITERIA_TYPES
     })
 
-    if RESULTS is not None:
-        criteria_df["AHP Weight"] = (RESULTS["weights"] * 100).round(2).astype(str) + " %"
+    if AHP_PART is not None:
+        criteria_df["AHP Weight"] = (AHP_PART["weights"] * 100).round(2).astype(str) + " %"
 
     st.dataframe(criteria_df, hide_index=True)
 
@@ -548,18 +993,18 @@ elif page == "Decision Criteria":
 
     st.info(
         "Criteria weights are not typed in directly: they are derived from "
-        "the pairwise comparisons on the **C1. AHP Analysis** page."
+        "the pairwise comparisons in step 3, **Set your priorities**."
     )
 
 
 elif page == "Selected Techniques":
-    st.title("Selected Techniques")
+    page_header("The techniques used", "Which of the course's decision-making methods this project uses, and how they fit together.")
 
     st.write(
-        "The course covers six decision-making techniques. "
-        "This project applies **two of them, AHP and TOPSIS, to the same "
-        "problem**. Each technique produces its own full ranking of the "
-        "alternatives, and the two rankings are then compared."
+        "The course covers six decision-making techniques. This project uses **AHP** to "
+        "work out how important each criterion is, then applies **two ranking techniques, "
+        "the Decision Matrix and TOPSIS, to the same problem**. Each one produces its own "
+        "ranking of the locations, and the two rankings are then compared."
     )
 
     techniques_df = pd.DataFrame({
@@ -571,57 +1016,150 @@ elif page == "Selected Techniques":
             "TOPSIS",
             "Simulation"
         ],
-        "Used": ["No", "No", "No", "Yes", "Yes", "No"],
+        "Used": ["Yes: ranking 1", "No", "No", "Yes: criteria weights", "Yes: ranking 2", "No"],
         "Reason": [
-            "Needs weights set by hand; AHP derives them more rigorously",
+            "Scores every location on every criterion and adds up the weighted scores",
             "Needs states of nature and probabilities; our data are deterministic",
             "Suited to sequential decisions with chance events",
-            "Turns expert judgement into consistent criteria weights and ranks alternatives",
-            "Ranks alternatives by distance to the ideal and anti-ideal solutions",
+            "Turns judgements about importance into consistent criteria weights",
+            "Ranks locations by distance to the ideal and worst solutions",
             "Needs probability distributions for uncertain inputs"
         ]
     })
     st.dataframe(techniques_df, hide_index=True)
 
-    col1, col2 = st.columns(2)
+    col1, col2, col3 = st.columns(3)
     with col1:
         st.subheader("AHP")
         st.markdown("""
         **Analytical Hierarchy Process**
 
         1. Compare the criteria in pairs (Saaty scale 1-9).
-        2. Derive the criteria weights and check consistency (CR < 0.10).
-        3. Compute each alternative's local priority under every criterion.
-        4. Global score = weighted sum of the local priorities.
+        2. Derive the criteria weights.
+        3. Check consistency (CR < 0.10).
         """)
     with col2:
+        st.subheader("Decision Matrix")
+        st.markdown("""
+        **Weighted scoring**
+
+        1. Normalise each criterion into shares.
+        2. Multiply by the AHP weights.
+        3. Add up: the highest total wins.
+        """)
+    with col3:
         st.subheader("TOPSIS")
         st.markdown("""
-        **Technique for Order Preference by Similarity to Ideal Solution**
+        **Similarity to the ideal solution**
 
-        1. Vector-normalise the decision matrix.
-        2. Multiply by the AHP criteria weights.
-        3. Find the ideal best (A+) and ideal worst (A-) solutions.
-        4. Rank by closeness coefficient C = S- / (S+ + S-).
+        1. Vector-normalise the data.
+        2. Multiply by the AHP weights.
+        3. Rank by closeness to the ideal: C = S- / (S+ + S-).
         """)
 
-    st.subheader("How the two techniques fit together")
+    st.subheader("How the techniques fit together")
     st.markdown("""
-    `Pairwise comparisons` → **AHP weights** → used by both
-    **AHP ranking** and **TOPSIS ranking** → **comparison** → **final recommendation**
+    `Pairwise comparisons` → **AHP weights** → used by both the
+    **Decision Matrix ranking** and the **TOPSIS ranking** → **comparison** → **final recommendation**
     """)
 
 
 elif page == "C1. AHP Analysis":
-    st.title("C1. AHP - Analytical Hierarchy Process")
-
-    st.write(
-        "Modify the pairwise comparisons below and press **Calculate**. "
-        "The reciprocal values, weights, consistency check and AHP "
-        "ranking of the alternatives update automatically."
+    page_header(
+        "Set your priorities",
+        "Compare the criteria two at a time: how much more important is the first one "
+        "than the second? Then press <b>Calculate</b>.",
+        step=3
     )
 
-    st.subheader("1. Editable Pairwise Comparisons")
+    tip(
+        "A value of <b>1</b> means both are equally important, <b>3</b> means the first "
+        "is a bit more important, <b>5</b> clearly more, <b>9</b> extremely more. "
+        "If the second one matters more, enter a fraction such as <b>0.333</b> (= 1/3)."
+    )
+    st.write("")
+
+    comparisons_df = pd.DataFrame({
+        "Comparison": [f"{a} vs {b}" for a, b, _ in DEFAULT_PAIRS],
+        "Importance": st.session_state["pairwise_values"]
+    })
+
+    with st.container(border=True, key="card_ahp"):
+        head, b1, b2 = st.columns([4, 1, 1], vertical_alignment="center")
+        head.markdown("#### Compare the criteria")
+        ahp_editor_key = f"ahp_comparisons_{st.session_state['editor_version']}"
+        if b1.button("Auto fill", width="stretch", key="ahp_autofill"):
+            current = pairwise_with_unsaved_edits(st.session_state["pairwise_values"], ahp_editor_key)
+            filled_values, count = autofill_pairwise(current)
+            if count:
+                commit(pairwise_values=filled_values)
+                st.session_state["editor_version"] += 1
+                st.rerun()
+            else:
+                st.toast("Nothing to fill: every comparison already has a value.")
+        if b2.button("Clear data", width="stretch", key="ahp_clear"):
+            commit(pairwise_values=[float("nan")] * len(DEFAULT_PAIRS))
+            st.session_state["ahp_calculated"] = False
+            st.session_state["editor_version"] += 1
+            st.rerun()
+
+        with st.form("ahp_form", border=False):
+            edited_comparisons = st.data_editor(
+                comparisons_df,
+                hide_index=True,
+                num_rows="fixed",
+                column_config={
+                    "Comparison": st.column_config.TextColumn(disabled=True),
+                    "Importance": st.column_config.NumberColumn(
+                        min_value=1 / 9, max_value=9.0, step=0.001, format="%.3f"
+                    )
+                },
+                key=ahp_editor_key,
+                placeholder="—"
+            )
+            ahp_submit = st.form_submit_button("Calculate", type="primary")
+
+    if ahp_submit:
+        values = pd.to_numeric(edited_comparisons["Importance"], errors="coerce").to_numpy(dtype=float)
+        entered = values[np.isfinite(values)]
+        if ((entered < 1 / 9 - 1e-9) | (entered > 9)).any():
+            st.error("Please enter values between 1/9 (0.111) and 9.")
+        else:
+            # Always save what was typed, so partial work is not lost
+            commit(pairwise_values=values.tolist())
+            st.session_state["ahp_calculated"] = bool(np.isfinite(values).all())
+            st.rerun()
+
+    missing = int((~np.isfinite(np.array(st.session_state["pairwise_values"], dtype=float))).sum())
+    if 0 < missing < len(DEFAULT_PAIRS):
+        st.warning(
+            f"Your comparisons are saved, but {missing} of them are still empty. "
+            "Fill them in and press **Calculate** to see the weights."
+        )
+
+    # Results stay hidden until Calculate has been pressed
+    if AHP_PART is not None and st.session_state.get("ahp_calculated", False):
+        st.write("")
+        st.html(weights_card_html(AHP_PART["weights"], title="What matters most",
+                                  subtitle="Criteria weights from your comparisons"))
+        cr_value = AHP_PART["ahp"]["cr"]
+        if cr_value < 0.10:
+            st.success(f"Your answers are consistent (CR = {cr_value:.3f}, below 0.10).")
+        else:
+            st.warning(
+                f"Your answers contradict each other a bit (CR = {cr_value:.3f}, should be "
+                "below 0.10). Try adjusting some comparisons."
+            )
+        st.button("See the full AHP calculation →", on_click=go_to, args=("AHP Details",))
+
+    step_nav(3)
+
+
+elif page == "AHP Details":
+    page_header(
+        "How AHP works out the weights",
+        "Every step of the AHP calculation behind your priorities in step 3."
+    )
 
     with st.expander("Saaty's scale"):
         st.markdown("""
@@ -636,42 +1174,24 @@ elif page == "C1. AHP Analysis":
         | 1/3, 1/5 ... | The second criterion is more important (enter e.g. 0.333) |
         """)
 
-    comparisons_df = pd.DataFrame({
-        "Comparison": [f"{a} vs {b}" for a, b, _ in DEFAULT_PAIRS],
-        "Importance": st.session_state["pairwise_values"]
-    })
-
-    with st.form("ahp_form"):
-        edited_comparisons = st.data_editor(
-            comparisons_df,
-            hide_index=True,
-            num_rows="fixed",
-            column_config={
-                "Comparison": st.column_config.TextColumn(disabled=True),
-                "Importance": st.column_config.NumberColumn(
-                    min_value=1 / 9, max_value=9.0, step=0.001, format="%.3f"
-                )
-            },
-            key="ahp_comparisons"
-        )
-        ahp_submit = st.form_submit_button("Calculate", type="primary")
-
-    if ahp_submit:
-        values = pd.to_numeric(edited_comparisons["Importance"], errors="coerce").to_numpy()
-        if not np.isfinite(values).all() or (values < 1 / 9 - 1e-9).any() or (values > 9).any():
-            st.error("Please enter values between 1/9 and 9.")
-        else:
-            st.session_state["pairwise_values"] = values.astype(float).tolist()
-            st.rerun()
-
-    if RESULTS is None:
-        show_invalid_data_error()
+    if AHP_PART is None or not st.session_state.get("ahp_calculated", False):
+        st.info("Fill in every comparison and press **Calculate** in step 3, **Set your priorities**, to see the calculations.")
+        st.button("Go to step 3 →", type="primary", on_click=go_to, args=("C1. AHP Analysis",))
         st.stop()
 
-    ahp = RESULTS["ahp"]
-    matrix = RESULTS["pair_matrix"]
-    weights = RESULTS["weights"]
+    ahp = AHP_PART["ahp"]
+    matrix = AHP_PART["pair_matrix"]
+    weights = AHP_PART["weights"]
     n = len(CRITERIA)
+
+    st.subheader("1. Your Pairwise Comparisons")
+    st.dataframe(
+        pd.DataFrame({
+            "Comparison": [f"{a} vs {b}" for a, b, _ in DEFAULT_PAIRS],
+            "Importance": st.session_state["pairwise_values"]
+        }).round(3),
+        hide_index=True
+    )
 
     st.subheader("2. Complete Pairwise Comparison Matrix")
     st.latex(r"a_{ji} = \frac{1}{a_{ij}}, \qquad a_{ii} = 1")
@@ -692,7 +1212,7 @@ elif page == "C1. AHP Analysis":
     })
     col1, col2 = st.columns([1, 1])
     col1.dataframe(weights_df.round(4), hide_index=True)
-    col2.bar_chart(weights_df.set_index("Criterion")["Percentage"], y_label="Weight (%)")
+    col2.html(weights_card_html(weights, subtitle="Calculated from the pairwise comparisons above"))
 
     st.subheader("5. Consistency Check")
     st.latex(
@@ -721,89 +1241,108 @@ elif page == "C1. AHP Analysis":
             "Please review your comparisons."
         )
 
-    st.subheader("6. Verification: Manual Method vs Exact Eigenvector")
-    st.write(
-        "The row-average method above is the approximation done by hand in the "
-        "course. The exact AHP weights are the principal eigenvector of the "
-        "pairwise matrix, calculated here with NumPy. A small difference "
-        "confirms that the manual calculation is correct."
-    )
-    verify_df = pd.DataFrame({
-        "Criterion": CRITERIA,
-        "Row-Average Weight (manual)": weights,
-        "Eigenvector Weight (exact)": RESULTS["eig_weights"],
-        "Difference": weights - RESULTS["eig_weights"]
-    })
-    st.dataframe(verify_df.round(5), hide_index=True)
-    v1, v2, v3 = st.columns(3)
-    v1.metric("Sum of weights", f"{weights.sum():.4f}")
-    v2.metric("λmax (manual)", f"{ahp['lambda_max']:.4f}")
-    v3.metric("λmax (eigenvalue)", f"{RESULTS['eig_lambda']:.4f}")
 
-    st.subheader("7. AHP Ranking of the Alternatives")
-    st.write(
-        "AHP is applied to the full hierarchy: each alternative receives a "
-        "local priority under every criterion, and these are combined with "
-        "the criteria weights."
+elif page == "Decision Matrix":
+    page_header(
+        "How the Decision Matrix ranks the locations",
+        "The first ranking method: give each location a score on every criterion, "
+        "multiply each score by the AHP weight and add them up. The highest total wins."
     )
-    st.latex(
-        r"\text{Benefit: } p_{ij} = \frac{x_{ij}}{\sum_k x_{kj}} \qquad "
-        r"\text{Cost: } p_{ij} = \frac{1/x_{ij}}{\sum_k 1/x_{kj}} \qquad "
-        r"\text{Score}_i = \sum_j w_j\, p_{ij}"
-    )
+
+    if RESULTS is None:
+        show_invalid_data_error()
+        st.stop()
 
     names = RESULTS["names"]
-    local_df = pd.DataFrame(RESULTS["local"], index=names, columns=CRITERIA)
-    st.markdown("**Local priorities (each column sums to 1)**")
-    st.dataframe(local_df.round(4))
+    weights = RESULTS["weights"]
+    norm = RESULTS["dm_norm"]
 
-    with st.expander("Why is this AHP? Show the pairwise matrix for one criterion"):
-        chosen = st.selectbox("Criterion", CRITERIA)
-        j = CRITERIA.index(chosen)
-        column = RESULTS["X"][:, j]
-        if IS_BENEFIT[j]:
-            alt_matrix = column[:, None] / column[None, :]
-        else:
-            alt_matrix = column[None, :] / column[:, None]
-        st.write(
-            f"Comparing the alternatives on **{chosen}** by the ratio of their "
-            "data values gives the pairwise matrix below. It is perfectly "
-            "consistent (CR = 0), so its eigenvector is exactly the local "
-            "priority column shown above."
+    st.subheader("1. Decision Matrix and Weights")
+    st.dataframe(pd.DataFrame(RESULTS["X"], index=names, columns=CRITERIA))
+    st.caption(
+        "Weights from AHP: " + ", ".join(
+            f"{c} = {w:.4f}" for c, w in zip(CRITERIA, weights)
         )
-        st.dataframe(pd.DataFrame(alt_matrix, index=names, columns=names).round(4))
-        alt_weights, _ = ahp_eigenvector_weights(alt_matrix)
-        st.dataframe(
-            pd.DataFrame({
-                "Alternative": names,
-                "Eigenvector": alt_weights,
-                "Local priority": RESULTS["local"][:, j]
-            }).round(4),
-            hide_index=True
-        )
-
-    st.markdown("**Weighted contributions (w × p) and global AHP score**")
-    contrib_df = pd.DataFrame(RESULTS["local"] * weights, index=names, columns=CRITERIA)
-    contrib_df["AHP Score"] = RESULTS["ahp_scores"]
-    contrib_df["AHP Rank"] = RESULTS["ahp_rank"]
-    st.dataframe(contrib_df.sort_values("AHP Rank").round(4))
-
-    ahp_best = names[int(np.argmax(RESULTS["ahp_scores"]))]
-    st.success(f"AHP recommends: **{ahp_best}**")
-
-    st.bar_chart(
-        pd.Series(RESULTS["ahp_scores"], index=names, name="AHP Score").sort_values(ascending=False),
-        y_label="AHP global score"
     )
+
+    st.subheader("2. Normalized Scores")
+    st.write(
+        "The criteria use different units (EGP, days, customers), so each column is "
+        "turned into shares that add up to 1. For cost criteria (rent, setup time, "
+        "competition) the value is inverted first, so a lower value gets a bigger share."
+    )
+    st.latex(
+        r"\text{Benefit: } s_{ij} = \frac{x_{ij}}{\sum_k x_{kj}} \qquad "
+        r"\text{Cost: } s_{ij} = \frac{1/x_{ij}}{\sum_k 1/x_{kj}}"
+    )
+    st.dataframe(pd.DataFrame(norm, index=names, columns=CRITERIA).round(4))
+
+    st.subheader("3. Weighted Scores and Total")
+    st.latex(r"\text{Score}_i = \sum_j w_j \, s_{ij}")
+    weighted_columns = [f"{c} ×{w * 100:.1f}%" for c, w in zip(CRITERIA, weights)]
+    contrib_df = pd.DataFrame(norm * weights, index=names, columns=weighted_columns)
+    contrib_df["Total Score"] = RESULTS["dm_scores"]
+    contrib_df["Rank"] = RESULTS["dm_rank"]
+    st.dataframe(contrib_df.sort_values("Rank").round(4))
+
+    dm_best = names[int(np.argmax(RESULTS["dm_scores"]))]
+    st.success(f"Decision Matrix recommends: **{dm_best}**")
+
+    st.subheader("4. Chart")
+    st.bar_chart(
+        pd.Series(RESULTS["dm_scores"], index=names, name="Score").sort_values(ascending=False),
+        y_label="Decision Matrix score"
+    )
+
+    st.subheader("5. Verification")
+    checks = pd.DataFrame({
+        "Check": [
+            "Each normalized column sums to 1",
+            "AHP weights sum to 1",
+            "Total scores sum to 1"
+        ],
+        "Result": [
+            "Pass" if np.allclose(norm.sum(axis=0), 1) else "Fail",
+            "Pass" if np.isclose(weights.sum(), 1) else "Fail",
+            "Pass" if np.isclose(RESULTS["dm_scores"].sum(), 1) else "Fail"
+        ]
+    })
+    st.dataframe(checks, hide_index=True)
+
+    with st.expander(f"Manual worked example for {dm_best}"):
+        i = names.index(dm_best)
+        X = RESULTS["X"]
+        steps = []
+        for j, criterion in enumerate(CRITERIA):
+            column = X[:, j]
+            column_total = column.sum() if IS_BENEFIT[j] else (1 / column).sum()
+            steps.append({
+                "Criterion": criterion,
+                "Type": CRITERIA_TYPES[j],
+                "x": X[i, j],
+                "Value used (x or 1/x)": X[i, j] if IS_BENEFIT[j] else 1 / X[i, j],
+                "Column total": column_total,
+                "Share s": norm[i, j],
+                "Weight w": weights[j],
+                "w × s": weights[j] * norm[i, j]
+            })
+        steps_df = pd.DataFrame(steps)
+        st.dataframe(steps_df.round(6), hide_index=True)
+        st.markdown(
+            "Score = " + " + ".join(f"{v:.4f}" for v in steps_df["w × s"])
+            + f" = **{steps_df['w × s'].sum():.4f}**"
+        )
 
 
 elif page == "C2. TOPSIS Analysis":
-    st.title("C2. TOPSIS - Location Ranking")
+    page_header("How TOPSIS ranks the locations",
+                "TOPSIS scores each location by how close it is to a perfect location "
+                "and how far it is from the worst one, using the AHP weights.")
 
     st.write(
         "TOPSIS ranks the alternative locations using the criteria weights "
-        "calculated by AHP. Change the data in **B. Data Input** or the "
-        "comparisons in **C1. AHP Analysis** and press **Calculate** to "
+        "calculated by AHP. Change the data in step 2 or the "
+        "comparisons in step 3 and press **Save** or **Calculate** to "
         "update these results."
     )
 
@@ -830,7 +1369,8 @@ elif page == "C2. TOPSIS Analysis":
 
     st.subheader("2. Weighted Normalized Matrix")
     st.latex(r"v_{ij} = w_j \, r_{ij}")
-    st.dataframe(pd.DataFrame(tp["weighted"], index=names, columns=CRITERIA).round(4))
+    weighted_columns = [f"{c} ×{w * 100:.1f}%" for c, w in zip(CRITERIA, weights)]
+    st.dataframe(pd.DataFrame(tp["weighted"], index=names, columns=weighted_columns).round(4))
 
     st.subheader("3. Ideal Best and Ideal Worst")
     st.latex(
@@ -926,7 +1466,7 @@ elif page == "C2. TOPSIS Analysis":
 
 
 elif page == "Techniques Comparison":
-    st.title("Comparison Between AHP and TOPSIS")
+    page_header("Compare the two methods", "The Decision Matrix and TOPSIS side by side: do they pick the same location?")
 
     if RESULTS is None:
         show_invalid_data_error()
@@ -938,252 +1478,206 @@ elif page == "Techniques Comparison":
     st.subheader("1. Side-by-side Rankings")
     compare_df = pd.DataFrame({
         "Alternative": names,
-        "AHP Score": RESULTS["ahp_scores"],
-        "AHP Rank": RESULTS["ahp_rank"],
+        "Decision Matrix Score": RESULTS["dm_scores"],
+        "Decision Matrix Rank": RESULTS["dm_rank"],
         "TOPSIS Closeness": RESULTS["topsis"]["closeness"],
         "TOPSIS Rank": RESULTS["topsis_rank"]
     })
-    compare_df["Rank Difference"] = compare_df["AHP Rank"] - compare_df["TOPSIS Rank"]
+    compare_df["Rank Difference"] = compare_df["Decision Matrix Rank"] - compare_df["TOPSIS Rank"]
     compare_df = compare_df.sort_values("TOPSIS Rank").reset_index(drop=True)
     st.dataframe(compare_df.round(4), hide_index=True)
 
-    d = (RESULTS["ahp_rank"] - RESULTS["topsis_rank"]).astype(float)
+    d = (RESULTS["dm_rank"] - RESULTS["topsis_rank"]).astype(float)
     spearman = 1 - 6 * (d ** 2).sum() / (n_alt * (n_alt ** 2 - 1))
 
-    ahp_best = names[int(np.argmin(RESULTS["ahp_rank"]))]
+    dm_best = names[int(np.argmin(RESULTS["dm_rank"]))]
     topsis_best = names[int(np.argmin(RESULTS["topsis_rank"]))]
 
     c1, c2, c3 = st.columns(3)
-    c1.metric("AHP best", ahp_best)
+    c1.metric("Decision Matrix best", dm_best)
     c2.metric("TOPSIS best", topsis_best)
     c3.metric("Rank correlation (Spearman)", f"{spearman:.3f}")
 
     st.subheader("2. Charts")
     col1, col2 = st.columns(2)
     with col1:
-        st.markdown("**AHP global score**")
-        st.bar_chart(pd.Series(RESULTS["ahp_scores"], index=names, name="AHP Score"))
+        st.markdown("**Decision Matrix score**")
+        st.bar_chart(pd.Series(RESULTS["dm_scores"], index=names, name="Decision Matrix Score"))
     with col2:
         st.markdown("**TOPSIS closeness coefficient**")
         st.bar_chart(pd.Series(RESULTS["topsis"]["closeness"], index=names, name="TOPSIS C"))
 
     st.markdown("**Rank given by each method (1 = best)**")
     st.bar_chart(
-        compare_df.set_index("Alternative")[["AHP Rank", "TOPSIS Rank"]],
+        compare_df.set_index("Alternative")[["Decision Matrix Rank", "TOPSIS Rank"]],
         stack=False
     )
 
     st.subheader("3. Do the two methods agree?")
-    same_ranking = (RESULTS["ahp_rank"] == RESULTS["topsis_rank"]).all()
+    same_ranking = (RESULTS["dm_rank"] == RESULTS["topsis_rank"]).all()
     if same_ranking:
         st.success(
             "Both methods produce exactly the same ranking. The decision is "
             "robust: it does not depend on which technique is used."
         )
-    elif ahp_best == topsis_best:
+    elif dm_best == topsis_best:
         st.info(
-            f"Both methods choose **{ahp_best}** as the best location, but "
+            f"Both methods choose **{dm_best}** as the best location, but "
             "the order of some lower-ranked alternatives differs."
         )
     else:
         st.warning(
-            f"The methods disagree: AHP chooses **{ahp_best}** while TOPSIS "
-            f"chooses **{topsis_best}**. The reasons are explained below."
+            f"The methods disagree: the Decision Matrix chooses **{dm_best}** while TOPSIS "
+            f"chooses **{topsis_best}**."
         )
-
-    st.subheader("4. Why the results can differ")
-    st.markdown("""
-    Both methods use the **same data** and the **same AHP weights**, so any
-    difference comes from how each method turns the data into a score:
-
-    | Aspect | AHP | TOPSIS |
-    |---|---|---|
-    | Normalisation | Share of the column total (cost criteria use 1/x) | Vector normalisation x / √Σx² |
-    | Treatment of cost criteria | Reciprocal 1/x, which strongly rewards very low values | Distance from the smallest value |
-    | Aggregation | Linear weighted sum (fully compensatory) | Euclidean distance to ideal and anti-ideal points |
-    | Reference point | None, absolute shares | Best and worst values in the current set |
-    | Effect of one very weak criterion | Offset linearly by strengths elsewhere | Squared distances amplify large gaps |
-    """)
-
-    disagreements = []
-    for a in range(n_alt):
-        for b in range(a + 1, n_alt):
-            ahp_order = np.sign(RESULTS["ahp_scores"][a] - RESULTS["ahp_scores"][b])
-            topsis_order = np.sign(RESULTS["topsis"]["closeness"][a] - RESULTS["topsis"]["closeness"][b])
-            if ahp_order != 0 and topsis_order != 0 and ahp_order != topsis_order:
-                disagreements.append((a, b) if ahp_order > 0 else (b, a))
-
-    if disagreements:
-        st.markdown("**Pairs ranked in opposite order by the two methods:**")
-        weights = RESULTS["weights"]
-        ahp_contrib = RESULTS["local"] * weights
-        tp = RESULTS["topsis"]
-        gap_best = (tp["weighted"] - tp["ideal_best"]) ** 2
-
-        for a, b in disagreements:
-            name_a, name_b = names[a], names[b]
-            ahp_gap = ahp_contrib[a] - ahp_contrib[b]
-            topsis_gap = gap_best[a] - gap_best[b]
-            ahp_reason = CRITERIA[int(np.argmax(ahp_gap))]
-            topsis_reason = CRITERIA[int(np.argmax(topsis_gap))]
-
-            st.markdown(
-                f"- AHP ranks **{name_a}** above **{name_b}**, but TOPSIS ranks "
-                f"**{name_b}** higher. In AHP, {name_a}'s biggest advantage comes "
-                f"from **{ahp_reason}** ({format_value(CRITERIA_COLUMNS[CRITERIA.index(ahp_reason)], RESULTS['X'][a, CRITERIA.index(ahp_reason)])} vs "
-                f"{format_value(CRITERIA_COLUMNS[CRITERIA.index(ahp_reason)], RESULTS['X'][b, CRITERIA.index(ahp_reason)])}). "
-                f"In TOPSIS, {name_a} is pushed furthest from the ideal on "
-                f"**{topsis_reason}** ({format_value(CRITERIA_COLUMNS[CRITERIA.index(topsis_reason)], RESULTS['X'][a, CRITERIA.index(topsis_reason)])} vs "
-                f"{format_value(CRITERIA_COLUMNS[CRITERIA.index(topsis_reason)], RESULTS['X'][b, CRITERIA.index(topsis_reason)])}), "
-                "and the squared distance penalises that gap more than AHP's linear sum does."
-            )
-
-        with st.expander("Per-criterion detail for the alternatives involved"):
-            involved = sorted({i for pair in disagreements for i in pair})
-            st.markdown("**AHP weighted contribution (higher is better)**")
-            st.dataframe(
-                pd.DataFrame(ahp_contrib[involved], index=[names[i] for i in involved], columns=CRITERIA).round(4)
-            )
-            st.markdown("**TOPSIS squared distance to ideal best (lower is better)**")
-            st.dataframe(
-                pd.DataFrame(gap_best[involved], index=[names[i] for i in involved], columns=CRITERIA).round(6)
-            )
-    else:
-        st.markdown(
-            "With the current inputs no pair of alternatives is ranked in opposite "
-            "order, so the differences in normalisation and aggregation above are "
-            "not large enough to change the decision. Try changing the data or "
-            "the pairwise comparisons to see when the methods start to disagree."
-        )
-
-    st.subheader("5. Roles of the two techniques")
-    roles_df = pd.DataFrame({
-        "Aspect": ["Main purpose", "Input", "Output", "Role in our project", "Main advantage", "Main weakness"],
-        "AHP": [
-            "Weight criteria and rank alternatives",
-            "Pairwise comparison matrix + decision matrix",
-            "Criteria weights and AHP scores",
-            "Provides the weights and a first ranking",
-            "Captures decision-maker preferences; consistency check",
-            "Subjective judgements; rank reversal possible"
-        ],
-        "TOPSIS": [
-            "Rank available alternatives",
-            "Decision matrix and criteria weights",
-            "Closeness coefficients and ranking",
-            "Provides a second ranking using AHP weights",
-            "Simple; considers both best and worst solutions",
-            "Needs weights from elsewhere; sensitive to normalisation"
-        ]
-    })
-    st.dataframe(roles_df, hide_index=True)
 
 
 elif page == "D. Final Recommendation":
-    st.title("D. Results & Final Recommendation")
+    page_header(
+        "Here is the best location",
+        "The recommendation combines the Decision Matrix and TOPSIS rankings. Change any input "
+        "and press <b>Save</b> or <b>Calculate</b> to see it update.",
+        step=4
+    )
 
     if RESULTS is None:
         show_invalid_data_error()
+        step_nav(4)
         st.stop()
 
     summary = RESULTS["summary"]
     names = RESULTS["names"]
     X = RESULTS["X"]
     weights = RESULTS["weights"]
+    n_alt = len(names)
 
     best_name = summary.iloc[0]["Alternative"]
     best_idx = names.index(best_name)
-    ahp_agrees = RESULTS["ahp_rank"][best_idx] == 1
-    topsis_agrees = RESULTS["topsis_rank"][best_idx] == 1
-
-    st.success(f"🏆 Recommended location: **{best_name}**")
-
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Recommended", best_name)
-    c2.metric("AHP Rank", int(RESULTS["ahp_rank"][best_idx]))
-    c3.metric("TOPSIS Rank", int(RESULTS["topsis_rank"][best_idx]))
-    c4.metric("TOPSIS Closeness", f"{RESULTS['topsis']['closeness'][best_idx]:.4f}")
-
-    st.subheader("Complete Ranking of Alternatives")
-    st.caption(
-        "Final rank = best average of the AHP rank and the TOPSIS rank; "
-        "ties are broken by the TOPSIS closeness coefficient."
-    )
-    st.dataframe(summary.round(4), hide_index=True)
-
-    col1, col2 = st.columns(2)
-    with col1:
-        st.markdown("**TOPSIS closeness coefficient**")
-        st.bar_chart(summary.set_index("Alternative")["TOPSIS Closeness"])
-    with col2:
-        st.markdown("**AHP global score**")
-        st.bar_chart(summary.set_index("Alternative")["AHP Score"])
-
-    st.subheader(f"Why {best_name}?")
+    dm_first = RESULTS["dm_rank"][best_idx] == 1
+    topsis_first = RESULTS["topsis_rank"][best_idx] == 1
+    closeness = RESULTS["topsis"]["closeness"]
 
     positions = criterion_positions(X, best_idx)
-    order = np.argsort(-weights)
+    order = list(np.argsort(-weights))
+
+    def ordinal(k):
+        return {1: "Best", 2: "2nd best", 3: "3rd best"}.get(k, f"{k}th")
+
     strengths, weaknesses = [], []
     for j in order:
-        text = (
-            f"**{CRITERIA[j]}** (weight {weights[j] * 100:.1f}%): "
+        item = (
+            f"<b>{CRITERIA[j]}</b> ({weights[j] * 100:.0f}% weight): "
             f"{format_value(CRITERIA_COLUMNS[j], X[best_idx, j])}, "
-            f"position {positions[j]} of {len(names)}"
+            f"{ordinal(positions[j]).lower()} of {n_alt}"
         )
-        if positions[j] <= (len(names) + 1) // 2:
-            strengths.append(text)
+        if positions[j] <= (n_alt + 1) // 2:
+            strengths.append(item)
         else:
-            weaknesses.append(text)
+            weaknesses.append(item)
 
-    if ahp_agrees and topsis_agrees:
-        agreement = "Both AHP and TOPSIS rank it first, so the recommendation does not depend on the technique used."
-    elif topsis_agrees:
-        agreement = "TOPSIS ranks it first and AHP ranks it close behind, giving it the best combined position."
-    elif ahp_agrees:
-        agreement = "AHP ranks it first and TOPSIS ranks it close behind, giving it the best combined position."
+    if dm_first and topsis_first:
+        badge = "✓ Both methods agree"
+    elif dm_first or topsis_first:
+        badge = f"✓ Ranked first by {'the Decision Matrix' if dm_first else 'TOPSIS'}, best overall"
     else:
-        agreement = "Neither method ranks it first on its own, but it has the best average position across both."
+        badge = "✓ Best combined position"
 
-    st.write(agreement)
+    why_items = "".join(f"<li>{s}</li>" for s in strengths[:2])
 
     col1, col2 = st.columns(2)
-    with col1:
-        st.markdown("**Strengths** (upper half of the alternatives)")
-        st.markdown("\n".join(f"- {s}" for s in strengths) or "- None")
-    with col2:
-        st.markdown("**Weaknesses** (lower half)")
-        st.markdown("\n".join(f"- {w}" for w in weaknesses) or "- None")
+    col1.html(f"""
+    <div class="dss-card dss-winner">
+      <div class="lbl">🏆 Recommended location</div>
+      <div class="name">{html_escape(best_name)}</div>
+      <span class="dss-badge">{badge}</span>
+      <ul class="dss-why">{why_items}</ul>
+      <div class="dss-stats">
+        <div class="dss-stat"><b>#{int(RESULTS['dm_rank'][best_idx])}</b><span>Decision Matrix rank</span></div>
+        <div class="dss-stat"><b>#{int(RESULTS['topsis_rank'][best_idx])}</b><span>TOPSIS rank</span></div>
+        <div class="dss-stat"><b>{closeness[best_idx] * 100:.0f}%</b><span>Closeness to ideal</span></div>
+      </div>
+    </div>""")
+    col2.html(weights_card_html(weights, title="What matters most",
+                                subtitle="Criteria weights from your AHP comparisons"))
 
-    if len(summary) > 1:
-        runner_up = summary.iloc[1]["Alternative"]
-        runner_idx = names.index(runner_up)
-        margin = RESULTS["topsis"]["closeness"][best_idx] - RESULTS["topsis"]["closeness"][runner_idx]
-        st.markdown(
-            f"The runner-up is **{runner_up}**. The TOPSIS closeness margin between "
-            f"them is **{margin:.4f}**"
-            + (
-                ", which is small; a modest change in the weights or data "
-                "could change the decision, so management should double-check "
-                "the inputs for these two locations." if abs(margin) < 0.05 else
-                ", which shows a clear lead for the recommended location."
-            )
+    st.write("")
+    ranking_rows = "".join(
+        f'<div class="dss-rank{" first" if i == 0 else ""}"><span class="dss-pos">{i + 1}</span>'
+        f'<b>{html_escape(row["Alternative"])}</b>'
+        f'<div class="dss-track"><div class="dss-fill" style="width:{row["TOPSIS Closeness"] * 100:.1f}%"></div></div>'
+        f'<span class="pct">{row["TOPSIS Closeness"] * 100:.1f}%</span></div>'
+        for i, row in summary.iterrows()
+    )
+    st.html(f"""
+    <div class="dss-card">
+      <h3>Full ranking</h3>
+      <p class="sub">Final order of all locations. Bars show TOPSIS closeness to the ideal location.</p>
+      {ranking_rows}
+    </div>""")
+
+    st.write("")
+    with st.container(border=True, key="card_why"):
+        st.markdown(f"#### Why {best_name}?")
+        if dm_first and topsis_first:
+            st.write("Both the Decision Matrix and TOPSIS rank it first, so the recommendation does not depend on the method used.")
+        elif dm_first or topsis_first:
+            st.write("One method ranks it first and the other close behind, giving it the best combined position.")
+        else:
+            st.write("Neither method ranks it first on its own, but it has the best average position across both.")
+
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**👍 Strengths**")
+            st.html("<ul class='dss-why'>" + ("".join(f"<li>{s}</li>" for s in strengths) or "<li>None</li>") + "</ul>")
+        with c2:
+            st.markdown("**👎 Weaknesses**")
+            st.html("<ul class='dss-why'>" + ("".join(f"<li>{w}</li>" for w in weaknesses) or "<li>None</li>") + "</ul>")
+
+        if n_alt > 1:
+            runner_up = summary.iloc[1]["Alternative"]
+            margin = closeness[best_idx] - closeness[names.index(runner_up)]
+            if abs(margin) < 0.05:
+                st.warning(
+                    f"**{runner_up}** is a close second (gap of {margin * 100:.1f} points). "
+                    "A small change in the data or priorities could swap them, so double-check "
+                    "the numbers for these two locations."
+                )
+            else:
+                st.success(
+                    f"**{best_name}** leads the runner-up, **{runner_up}**, by "
+                    f"{margin * 100:.1f} points: a clear lead."
+                )
+
+    with st.expander("Show the full results table and charts"):
+        st.caption(
+            "Final rank = best average of the Decision Matrix rank and the TOPSIS rank; "
+            "ties are broken by the TOPSIS closeness coefficient."
         )
+        st.dataframe(summary.round(4), hide_index=True)
+        ch1, ch2 = st.columns(2)
+        with ch1:
+            st.markdown("**TOPSIS closeness coefficient**")
+            st.bar_chart(summary.set_index("Alternative")["TOPSIS Closeness"])
+        with ch2:
+            st.markdown("**Decision Matrix score**")
+            st.bar_chart(summary.set_index("Alternative")["Decision Matrix Score"])
 
-    st.info(
+    st.caption(
         "This recommendation is based on hypothetical educational data, "
         f"not actual {st.session_state['company_name']} business data."
     )
+    step_nav(4)
 
 
 elif page == "Limitations and Conclusion":
-    st.title("Limitations and Conclusion")
+    page_header("Limitations and conclusion", "What this tool can and cannot tell you.")
 
     st.subheader("Project Limitations")
     st.markdown("""
     - The numerical data are hypothetical and not real company data.
     - The results depend on the decision-maker's judgements in AHP.
     - Changes in criteria weights may affect the final ranking.
-    - AHP and TOPSIS normalise data differently, so they can rank close
+    - The Decision Matrix and TOPSIS normalise data differently, so they can rank close
       alternatives in a different order.
     - Both methods assume the data are known with certainty; uncertainty
       (e.g. in expected customers) is not modelled.
@@ -1206,12 +1700,13 @@ elif page == "Limitations and Conclusion":
     This Decision Support System helps {company} evaluate potential
     locations for a new branch in Alexandria.
 
-    AHP is used to calculate the importance of the decision criteria and to
-    produce a first ranking of the locations, while TOPSIS produces a second
-    ranking based on each location's distance to the ideal and worst
-    solutions. Comparing the two rankings shows how robust the decision is.{final_text}
+    AHP is used to calculate the importance of the decision criteria. The
+    Decision Matrix then produces a first ranking of the locations by adding
+    up their weighted scores, while TOPSIS produces a second ranking based on
+    each location's distance to the ideal and worst solutions. Comparing the
+    two rankings shows how robust the decision is.{final_text}
 
-    By combining both techniques, the system provides a structured,
+    By combining these techniques, the system provides a structured,
     transparent and interactive approach to selecting the most suitable location.
     """)
 
