@@ -1,3 +1,4 @@
+import base64
 from html import escape as html_escape
 from pathlib import Path
 
@@ -6,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 ASSETS = Path(__file__).parent / "assets"
-LOGO_DARK = ASSETS / "logo_dark.png"
+LOGO_WORDMARK = ASSETS / "logo_wordmark.png"
 LOGO_EMBLEM = ASSETS / "logo_emblem.png"
 
 st.set_page_config(
@@ -514,80 +515,115 @@ st.html(f"""
   [data-testid="stMainBlockContainer"] {{ max-width: 1180px; padding-top: 3.6rem; }}
   [data-testid="stHeader"] {{ background: transparent; }}
   .st-key-undo_button {{ display: none !important; }}
+  .stApp, [data-testid="stSidebar"] {{
+    --dss-muted: color-mix(in srgb, currentColor 62%, transparent);
+    --dss-faint: color-mix(in srgb, currentColor 45%, transparent);
+    --dss-soft: color-mix(in srgb, currentColor 80%, transparent);
+    --dss-line: color-mix(in srgb, currentColor 13%, transparent);
+    --dss-surface: color-mix(in srgb, currentColor 4%, transparent);
+    --dss-track: color-mix(in srgb, currentColor 12%, transparent);
+    --dss-hover: color-mix(in srgb, currentColor 6%, transparent);
+    --dss-accent-text: color-mix(in srgb, #e5232b 78%, currentColor);
+    --dss-shadow: 0 6px 20px rgba(0,0,0,.14);
+  }}
 
   /* Cards */
-  [class*="st-key-card"] {{ background: #151517; box-shadow: 0 10px 30px rgba(0,0,0,.45); }}
+  [class*="st-key-card"] {{ background: var(--dss-surface); box-shadow: var(--dss-shadow); }}
 
   /* Buttons */
   [data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primaryFormSubmit"] {{
-    box-shadow: 0 0 18px rgba(229,35,43,.35); font-weight: 700; }}
+    box-shadow: 0 0 16px rgba(229,35,43,.28); font-weight: 700; }}
 
   /* Page header */
   .dss-top {{ display: flex; align-items: center; gap: 14px; font-size: 13px;
-             color: #9c9ca5; margin: 0 0 22px; }}
-  .dss-progress {{ flex: 1; height: 6px; background: #26262a; border-radius: 999px; overflow: hidden; }}
+             color: var(--dss-muted); margin: 0 0 22px; }}
+  .dss-progress {{ flex: 1; height: 6px; background: var(--dss-track); border-radius: 999px; overflow: hidden; }}
   .dss-progress div {{ height: 100%; background: {ACCENT}; border-radius: 999px; }}
   .dss-eyebrow {{ color: {ACCENT}; font-weight: 700; font-size: 13px; letter-spacing: .07em;
                  text-transform: uppercase; margin: 0; }}
   .dss-h1 {{ font-size: 2.1rem; font-weight: 800; margin: 4px 0 6px; line-height: 1.2; }}
-  .dss-lead {{ color: #9c9ca5; margin: 0 0 6px; max-width: 75ch; font-size: 1rem; }}
+  .dss-lead {{ color: var(--dss-muted); margin: 0 0 6px; max-width: 75ch; font-size: 1rem; }}
   .dss-tip {{ background: rgba(229,35,43,.08); border: 1px solid rgba(229,35,43,.3);
              border-radius: 12px; padding: 12px 16px; font-size: .95rem; }}
 
   /* Sidebar */
   [data-testid="stSidebar"] [data-testid="stElementToolbar"] {{ display: none; }}
-  .dss-brand-sub {{ color: #85858e; font-size: 12.5px; margin: -6px 0 4px 2px; }}
+  .dss-brand-sub {{ color: var(--dss-muted); font-size: 12.5px; margin: -6px 0 4px 2px; }}
   .dss-label {{ text-transform: uppercase; letter-spacing: .08em; font-size: 11px; font-weight: 700;
-               color: #85858e; margin: 14px 0 2px 6px; }}
+               color: var(--dss-muted); margin: 14px 0 2px 6px; }}
   [class*="st-key-navgroup"] button {{ justify-content: flex-start; background: transparent;
-      border: none; box-shadow: none; padding: .5rem .75rem; min-height: 2.5rem; color: #f2f2f3; }}
-  [class*="st-key-navgroup"] button:hover {{ background: rgba(255,255,255,.05); color: #fff; }}
+      border: none; box-shadow: none; padding: .5rem .75rem; min-height: 2.5rem; color: inherit; }}
+  [class*="st-key-navgroup"] button:hover {{ background: var(--dss-hover); color: inherit; }}
   [class*="st-key-navgroup"] button > div {{ justify-content: flex-start; }}
   [class*="st-key-navgroup"] button p {{ font-weight: 600; font-size: .93rem; }}
-  [class*="st-key-navgroup"] [data-testid="stIconMaterial"] {{ color: #6b6b74; }}
-  .st-key-navgroup_learn button p {{ font-weight: 500; color: #b5b5bd; }}
+  [class*="st-key-navgroup"] [data-testid="stIconMaterial"] {{ color: var(--dss-faint); }}
+  .st-key-navgroup_learn button p {{ font-weight: 500; color: var(--dss-soft); }}
   [class*="st-key-navgroup"] [data-testid="stVerticalBlock"] {{ gap: 2px; }}
 
   /* Result cards */
-  .dss-card {{ background: #151517; border: 1px solid #27272b; border-radius: 14px;
-              padding: 20px 22px; box-shadow: 0 10px 30px rgba(0,0,0,.45); height: 100%; }}
+  .dss-card {{ background: var(--dss-surface); border: 1px solid var(--dss-line); border-radius: 14px;
+              padding: 20px 22px; box-shadow: var(--dss-shadow); height: 100%; }}
   .dss-card h3 {{ font-size: 1.1rem; margin: 0; }}
-  .dss-card .sub {{ color: #9c9ca5; font-size: .85rem; margin: 2px 0 6px; }}
-  .dss-winner {{ background: radial-gradient(120% 140% at 0% 0%, rgba(229,35,43,.35), #151517 60%); }}
-  .dss-winner .lbl {{ font-size: 13px; font-weight: 700; color: #9c9ca5; text-transform: uppercase;
+  .dss-card .sub {{ color: var(--dss-muted); font-size: .85rem; margin: 2px 0 6px; }}
+  .dss-winner {{ background: radial-gradient(120% 140% at 0% 0%, rgba(229,35,43,.28), transparent 60%), var(--dss-surface); }}
+  .dss-winner .lbl {{ font-size: 13px; font-weight: 700; color: var(--dss-muted); text-transform: uppercase;
                      letter-spacing: .06em; }}
   .dss-winner .name {{ font-size: 2.4rem; font-weight: 800; margin: 2px 0 8px; line-height: 1.1; }}
-  .dss-badge {{ display: inline-block; background: rgba(229,35,43,.16); color: #ff6b70; font-weight: 600;
+  .dss-badge {{ display: inline-block; background: rgba(229,35,43,.16); color: var(--dss-accent-text); font-weight: 600;
                font-size: 13px; padding: 4px 10px; border-radius: 999px; }}
   .dss-why {{ margin: 14px 0 0; padding-left: 18px; font-size: .95rem; }}
   .dss-why li {{ margin: 3px 0; }}
   .dss-stats {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 18px; }}
-  .dss-stat {{ border: 1px solid #27272b; border-radius: 10px; padding: 10px 12px; background: #151517; }}
+  .dss-stat {{ border: 1px solid var(--dss-line); border-radius: 10px; padding: 10px 12px; background: var(--dss-surface); }}
   .dss-stat b {{ display: block; font-size: 1.3rem; }}
-  .dss-stat span {{ font-size: 12px; color: #9c9ca5; }}
+  .dss-stat span {{ font-size: 12px; color: var(--dss-muted); }}
   .dss-rank {{ display: grid; grid-template-columns: 36px minmax(90px, 160px) 1fr 64px; align-items: center;
-              gap: 12px; padding: 9px 0; border-bottom: 1px solid #27272b; font-size: .95rem; }}
+              gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--dss-line); font-size: .95rem; }}
   .dss-rank:last-child {{ border-bottom: 0; }}
   .dss-pos {{ width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;
-             font-weight: 700; font-size: 13px; background: #26262a; }}
+             font-weight: 700; font-size: 13px; background: var(--dss-track); }}
   .dss-rank.first .dss-pos {{ background: {ACCENT}; color: #fff; }}
   .dss-rank b {{ font-weight: 600; }}
-  .dss-rank .pct {{ text-align: right; color: #9c9ca5; font-variant-numeric: tabular-nums; }}
-  .dss-track {{ height: 10px; border-radius: 999px; background: #26262a; overflow: hidden; }}
+  .dss-rank .pct {{ text-align: right; color: var(--dss-muted); font-variant-numeric: tabular-nums; }}
+  .dss-track {{ height: 10px; border-radius: 999px; background: var(--dss-track); overflow: hidden; }}
   .dss-fill {{ height: 100%; border-radius: 999px; background: {ACCENT}; }}
-  .dss-legend {{ font-size: .85rem; color: #9c9ca5; }}
-  .dss-legend b {{ color: #f2f2f3; }}
-  .dss-stepcard {{ background: #151517; border: 1px solid #27272b; border-radius: 14px; padding: 16px; height: 100%; }}
+  .dss-legend {{ font-size: .85rem; color: var(--dss-muted); }}
+  .dss-legend b {{ color: var(--dss-accent-text); }}
+  .dss-stepcard {{ background: var(--dss-surface); border: 1px solid var(--dss-line); border-radius: 14px; padding: 16px; height: 100%; }}
   .dss-stepcard .n {{ width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center;
-                     background: rgba(229,35,43,.16); color: #ff6b70; font-weight: 700; font-size: 13px; margin-bottom: 10px; }}
+                     background: rgba(229,35,43,.16); color: var(--dss-accent-text); font-weight: 700; font-size: 13px; margin-bottom: 10px; }}
   .dss-stepcard b {{ display: block; margin-bottom: 2px; }}
-  .dss-stepcard span {{ color: #9c9ca5; font-size: .88rem; }}
+  .dss-stepcard span {{ color: var(--dss-muted); font-size: .88rem; }}
   @media (max-width: 640px) {{
     .dss-rank {{ grid-template-columns: 30px 90px 1fr 52px; gap: 8px; }}
     .dss-h1 {{ font-size: 1.7rem; }}
   }}
 </style>
 """)
+
+
+def data_uri(file):
+    return "data:image/png;base64," + base64.b64encode(file.read_bytes()).decode()
+
+
+def logo_html():
+    """Brand logo that follows the theme: the red emblem plus a wordmark
+    painted in the current text colour (white in dark mode, black in light)."""
+    wordmark = data_uri(LOGO_WORDMARK)
+    return f"""
+    <div class="dss-logo">
+      <img src="{data_uri(LOGO_EMBLEM)}" alt="Buffalo Burger">
+      <div class="dss-wordmark" role="img" aria-label="Buffalo Burger"
+           style="-webkit-mask-image:url({wordmark}); mask-image:url({wordmark});"></div>
+    </div>
+    <style>
+      .dss-logo {{ width: 170px; text-align: center; }}
+      .dss-logo img {{ width: 104px; display: block; margin: 0 auto 6px; }}
+      .dss-wordmark {{ width: 170px; aspect-ratio: 600 / 99; background: currentColor;
+          -webkit-mask-size: contain; mask-size: contain;
+          -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat;
+          -webkit-mask-position: center; mask-position: center; }}
+    </style>"""
 
 
 def page_header(title, lead="", step=None):
@@ -634,15 +670,20 @@ def weights_card_html(weights, title="Criteria Weights Visualization",
     )
     return f"""
     <style>
-      .cw-card {{ background: #151517; border: 1px solid #27272b; border-radius: 14px;
-                 padding: 18px 20px 20px; box-shadow: 0 10px 30px rgba(0,0,0,.45); height: 100%; }}
+      .cw-card {{ --dss-surface: color-mix(in srgb, currentColor 4%, transparent);
+                 --dss-line: color-mix(in srgb, currentColor 13%, transparent);
+                 --dss-muted: color-mix(in srgb, currentColor 62%, transparent);
+                 --dss-track: color-mix(in srgb, currentColor 12%, transparent);
+                 --dss-shadow: 0 6px 20px rgba(0,0,0,.14);
+                 background: var(--dss-surface); border: 1px solid var(--dss-line); border-radius: 14px;
+                 padding: 18px 20px 20px; box-shadow: var(--dss-shadow); height: 100%; }}
       .cw-title {{ text-align: right; font-weight: 700; font-size: 1.1rem; margin: 0 0 4px; }}
-      .cw-sub {{ text-align: right; color: #9c9ca5; font-size: 0.85rem; margin: 0 0 12px; }}
+      .cw-sub {{ text-align: right; color: var(--dss-muted); font-size: 0.85rem; margin: 0 0 12px; }}
       .cw-row {{ margin-top: 12px; }}
       .cw-labels {{ display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; }}
-      .cw-pct {{ color: #9c9ca5; font-variant-numeric: tabular-nums; }}
+      .cw-pct {{ color: var(--dss-muted); font-variant-numeric: tabular-nums; }}
       .cw-name {{ font-weight: 700; }}
-      .cw-track {{ height: 10px; border-radius: 999px; background: #26262a;
+      .cw-track {{ height: 10px; border-radius: 999px; background: var(--dss-track);
                   display: flex; justify-content: flex-end; overflow: hidden; }}
       .cw-fill {{ height: 100%; border-radius: 999px; background: {ACCENT}; }}
     </style>
@@ -661,7 +702,7 @@ page = st.session_state["page"]
 st.session_state.setdefault("visited", set()).add(page)
 
 with st.sidebar:
-    st.image(str(LOGO_DARK), width=170)
+    st.html(logo_html())
     st.html('<div class="dss-brand-sub">Branch location helper</div>')
 
     with st.container(key="navgroup_home"):
@@ -694,7 +735,7 @@ else:
     active_key = f"nav_learn{[p[0] for p in LEARN_PAGES].index(page)}"
 nav_css.append(
     f".st-key-{active_key} button {{ background: rgba(229,35,43,.16) !important; }}"
-    f".st-key-{active_key} button p {{ color: #fff !important; }}"
+    f".st-key-{active_key} button p {{ color: inherit !important; font-weight: 700 !important; }}"
     f".st-key-{active_key} [data-testid='stIconMaterial'] {{ color: {ACCENT} !important; }}"
 )
 for i in range(len(STEPS)):
