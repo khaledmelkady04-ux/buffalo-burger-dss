@@ -764,6 +764,25 @@ if st.session_state.get("last_page") != page:
         unsafe_allow_javascript=True
     )
 
+# Open in light mode by default. Streamlit keeps the theme in localStorage.
+# On a visitor's first visit, save "Light" there and reload once; a theme the
+# visitor picks from the menu afterwards is kept.
+if not st.session_state.get("default_theme_checked"):
+    st.session_state["default_theme_checked"] = True
+    st.sidebar.html(
+        """<script>
+        (function () {
+          try {
+            if (localStorage.getItem("dssLightDefault")) return;
+            localStorage.setItem("dssLightDefault", "1");
+            localStorage.setItem("stActiveTheme-" + window.location.pathname + "-v2", JSON.stringify("Light"));
+            window.location.reload();
+          } catch (e) {}
+        })();
+        </script>""",
+        unsafe_allow_javascript=True
+    )
+
 # Hidden button: only the Ctrl+Z shortcut is used to trigger it
 st.sidebar.button(
     "Undo",
